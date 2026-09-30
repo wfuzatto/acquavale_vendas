@@ -52,10 +52,35 @@ $order = !empty($_GET['order'])
     ? $service->getOrderByCode((string)$_GET['order'])
     : null;
 
+if ($order && $order['status'] === 'paid') {
+    // Read the delivery result here as well: older deployed OrderService
+    // versions return tickets without integration_state/integration_details.
+    // The confirmation page must use the current callback data in either case.
+    $integrationQuery = db()->prepare(
+        "SELECT t.id, COALESCE(ti.state,'pending') integration_state,
+                ti.details integration_details
+         FROM acquavale_vendas_tickets t
+         LEFT JOIN acquavale_vendas_ticket_integrations ti
+                ON ti.ticket_id=t.id AND ti.consumer='vale-visitor'
+         WHERE t.order_id=?"
+    );
+    $integrationQuery->execute([(int)$order['id']]);
+    $ticketIntegrations = [];
+    foreach ($integrationQuery->fetchAll() as $integration) {
+        $ticketIntegrations[(int)$integration['id']] = $integration;
+    }
+    foreach ($order['tickets'] as $ticketIndex => $ticket) {
+        $integration = $ticketIntegrations[(int)$ticket['id']] ?? [];
+        $order['tickets'][$ticketIndex]['integration_state'] = $integration['integration_state'] ?? 'pending';
+        $order['tickets'][$ticketIndex]['integration_details'] = $integration['integration_details'] ?? null;
+    }
+    header('Cache-Control: private, no-store, max-age=0');
+}
+
 $products = db()->query("SELECT * FROM acquavale_vendas_products WHERE active=1 ORDER BY sort_order,id")->fetchAll();
 
 // When the local development bypass is enabled, initialize the reservation in
-// the server session so the wizard can start at the ticket step immediately.
+// the server session so the wizard can continue through its normal gate.
 if (
     !$order &&
     (bool)cfg('reservation.bypass',false) &&
@@ -75,13 +100,24 @@ foreach ($products as $product) {
     ];
 }
 
-$validatedReservation = (!$order && isset($_SESSION['validated_reservation']) && is_array($_SESSION['validated_reservation']))
-    ? $_SESSION['validated_reservation']
+$sessionReservation=$_SESSION['validated_reservation']??null;
+if (
+    !$order &&
+    !(bool)cfg('reservation.bypass',false) &&
+    is_array($sessionReservation) &&
+    str_starts_with(strtoupper(trim((string)($sessionReservation['reservation_code']??''))),'DEV-')
+) {
+    unset($_SESSION['validated_reservation']);
+    $sessionReservation=null;
+}
+
+$validatedReservation = (!$order && is_array($sessionReservation))
+    ? $sessionReservation
     : null;
 
 $currentStep = $order
     ? ($order['status'] === 'paid' ? 6 : 5)
-    : ($validatedReservation ? 1 : 0);
+    : 0;
 
 function renderSteps(int $current, bool $interactive = false): void
 {
@@ -228,12 +264,12 @@ function renderSteps(int $current, bool $interactive = false): void
             <div class="stage-heading">
                 <span class="stage-kicker">Passo 6</span>
                 <h2>QR Codes e envio</h2>
-                <p>Os QR Codes foram gerados individualmente. A integração de envio automático será ligada ao serviço de e-mail/WhatsApp na próxima etapa do projeto.</p>
+                <p>Acompanhe a preparação dos ingressos. O QR Code oficial aparece após a confirmação da integração com o controle de acesso.</p>
             </div>
 
             <div class="notice success final-success">
                 <strong>Compra concluída.</strong>
-                Os ingressos estão ativos e preparados para validação nas catracas.
+                O pagamento foi registrado. Confira abaixo o estado de preparação de cada ingresso.
             </div>
 
             <?php if (is_array($debugPushNotice)): ?>
@@ -243,15 +279,31 @@ function renderSteps(int $current, bool $interactive = false): void
             <?php endif; ?>
 
             <div class="qr-grid">
+                <?php $readyTicketCount = 0; ?>
                 <?php foreach ($order['tickets'] as $index => $ticket): ?>
-                <article class="card qr-ticket">
+                <?php
+                    $integrationState = $ticket['integration_state'] ?? 'pending';
+                    $details = json_decode((string)($ticket['integration_details'] ?? ''), true);
+                    $qrImage = (string)($details['access_credential']['qr_image'] ?? '');
+                    $qrBytes = str_starts_with($qrImage, 'data:image/png;base64,')
+                        ? base64_decode(substr($qrImage, 22), true) : false;
+                    $qrInfo = is_string($qrBytes) && strlen($qrBytes) <= 524288 ? @getimagesizefromstring($qrBytes) : false;
+                    $integrationConfirmed = $integrationState === 'confirmed';
+                    $qrReady = $integrationConfirmed && ($qrInfo['mime'] ?? '') === 'image/png';
+                    if ($qrReady) $readyTicketCount++;
+                ?>
+                <article class="card qr-ticket" data-ready="<?=$qrReady ? '1' : '0'?>">
                     <div class="qr-ticket-top">
                         <span class="pill">Pessoa <?=($index + 1)?></span>
-                        <span class="status active">Ativo</span>
+                        <span class="status <?=$integrationConfirmed ? 'active' : ''?>"><?=e($integrationConfirmed ? 'Integrado' : ($integrationState === 'failed' ? 'Requer atendimento' : 'Em preparação'))?></span>
                     </div>
                     <h3><?=e($ticket['first_name'].' '.$ticket['last_name'])?></h3>
                     <p><?=e($ticket['product_name'])?></p>
-                    <div class="qr-box" data-qr="<?=e($ticket['ticket_code'])?>"></div>
+                    <?php if ($qrReady): ?>
+                    <img src="<?=e($qrImage)?>" width="190" height="190" alt="QR Code oficial do ingresso">
+                    <?php else: ?>
+                    <p class="muted"><?= $integrationState === 'failed' ? 'Precisamos conferir os dados deste ingresso. Procure o atendimento informando o código abaixo.' : 'Aguardando o QR Code oficial. Atualize esta página para consultar o andamento.' ?></p>
+                    <?php endif; ?>
                     <div class="ticket-code"><?=e($ticket['ticket_code'])?></div>
                     <div class="qr-validity">
                         <span>Entrada</span>
@@ -282,22 +334,36 @@ function renderSteps(int $current, bool $interactive = false): void
                         <button class="btn btn-primary" type="submit">DEBUG · Reenviar ao Visitor</button>
                     </form>
                     <?php endif; ?>
-                    <button class="btn btn-outline" type="button" onclick="window.print()">Imprimir QR Codes</button>
+                    <button class="btn btn-outline" id="print-tickets" type="button" onclick="window.print()" <?=$readyTicketCount > 0 ? '' : 'disabled'?>>Imprimir QR Codes</button>
                 </div>
             </div>
         </div>
     </section>
 
-    <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
     <script>
-    document.querySelectorAll('.qr-box').forEach(function(el){
-        new QRCode(el,{
-            text:el.dataset.qr,
-            width:190,
-            height:190,
-            correctLevel:QRCode.CorrectLevel.M
-        });
-    });
+    (() => {
+        let attempts = 0;
+        async function refreshTickets() {
+            if (!document.querySelector('.qr-ticket[data-ready="0"]') || ++attempts > 120) return;
+            if (!document.hidden) {
+                const controller = new AbortController();
+                const timeout = setTimeout(() => controller.abort(), 10000);
+                try {
+                    const response = await fetch(location.href, {cache: 'no-store', signal: controller.signal});
+                    if (response.ok) {
+                        const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+                        const grid = page.querySelector('.qr-grid');
+                        if (grid) document.querySelector('.qr-grid').replaceWith(grid);
+                        const printButton = page.querySelector('#print-tickets');
+                        if (printButton) document.querySelector('#print-tickets').disabled = printButton.disabled;
+                    }
+                } catch (_) { /* Keep the purchase visible while reconnecting. */ }
+                finally { clearTimeout(timeout); }
+            }
+            setTimeout(refreshTickets, 5000);
+        }
+        setTimeout(refreshTickets, 5000);
+    })();
     </script>
     <?php endif; ?>
 </main>
@@ -333,11 +399,11 @@ function renderSteps(int $current, bool $interactive = false): void
                 <div class="notice error wizard-error"><?=e($error)?></div>
             <?php endif; ?>
 
-            <section class="wizard-stage <?=$validatedReservation ? '' : 'is-active'?>" data-step="0">
+            <section class="wizard-stage is-active" data-step="0">
                 <div class="stage-heading">
                     <span class="stage-kicker">Passo 0</span>
                     <h2>Procure sua reserva</h2>
-                    <p>Informe o número da reserva do hotel. A consulta usa o mesmo backend online do iPlate: o servidor autentica, recebe o api_token e valida a reserva antes de liberar a compra.</p>
+                    <p>Informe o número da reserva do hotel. O sistema autentica na API Expresso, recebe um token e verifica a reserva antes de liberar a compra.</p>
                 </div>
 
                 <div class="reservation-gate card panel">
@@ -394,7 +460,7 @@ function renderSteps(int $current, bool $interactive = false): void
                 </div>
             </section>
 
-            <section class="wizard-stage <?=$validatedReservation ? 'is-active' : ''?>" data-step="1">
+            <section class="wizard-stage" data-step="1">
                 <div class="stage-heading">
                     <span class="stage-kicker">Passo 1</span>
                     <h2>Escolha os ingressos e a quantidade</h2>

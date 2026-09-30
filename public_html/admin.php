@@ -130,7 +130,7 @@ if($action==='orders'){
         $s=db()->prepare("SELECT * FROM acquavale_vendas_orders WHERE id=?");$s->execute([$id]);$o=$s->fetch();
         if(!$o){echo '<div class="notice error">Pedido não encontrado.</div>';adminFoot();exit;}
         $s=db()->prepare("SELECT t.*,v.first_name,v.last_name,v.email,v.phone,v.document_type,v.document_number,v.sex,v.id visitor_id,p.name product_name,
-            COALESCE(ti.state,'pending') integration_state,ti.external_reservation_id,ti.hcp_visitor_id,ti.hcp_reference,ti.message integration_message,ti.last_attempt_at,ti.confirmed_at
+            COALESCE(ti.state,'pending') integration_state,ti.external_reservation_id,ti.hcp_visitor_id,ti.hcp_reference,ti.message integration_message,ti.details integration_details,ti.last_attempt_at,ti.confirmed_at
             FROM acquavale_vendas_tickets t
             JOIN acquavale_vendas_visitors v ON v.id=t.visitor_id
             JOIN acquavale_vendas_products p ON p.id=t.product_id
@@ -147,8 +147,15 @@ if($action==='orders'){
             <p><strong>Total:</strong> <?=money($o['total'])?></p>
         </div>
         <h3 style="color:var(--navy)">Visitantes / ingressos</h3>
-        <div class="card panel table-wrap"><table><thead><tr><th>Foto</th><th>Visitante</th><th>Documento</th><th>Ingresso</th><th>Validade</th><th>Código</th><th>HikCentral</th></tr></thead><tbody>
+        <div class="card panel table-wrap visitor-table-wrap"><table class="visitor-tickets-table"><thead><tr><th>Foto</th><th>Visitante</th><th>Documento</th><th>Ingresso</th><th>Validade</th><th>Código</th><th>HikCentral</th><th class="qr-column">QR Code</th></tr></thead><tbody>
         <?php foreach($tickets as $t): ?>
+        <?php
+            $integrationDetails=json_decode((string)($t['integration_details']??''),true);
+            $qrImage=(string)($integrationDetails['access_credential']['qr_image']??'');
+            $qrBytes=str_starts_with($qrImage,'data:image/png;base64,')?base64_decode(substr($qrImage,22),true):false;
+            $qrInfo=is_string($qrBytes)&&strlen($qrBytes)<=524288?@getimagesizefromstring($qrBytes):false;
+            $qrReady=($qrInfo['mime']??'')==='image/png';
+        ?>
         <tr>
             <td><img src="admin.php?action=photo&id=<?=(int)$t['visitor_id']?>" style="width:64px;height:64px;object-fit:cover;border-radius:14px"></td>
             <td><strong><?=e($t['first_name'].' '.$t['last_name'])?></strong><br><small><?=e($t['email'])?> · <?=e($t['phone'])?></small></td>
@@ -162,10 +169,58 @@ if($action==='orders'){
                 <?php if($t['hcp_visitor_id']): ?><br><small>Visitor ID: <?=e($t['hcp_visitor_id'])?></small><?php endif; ?>
                 <?php if($t['confirmed_at']): ?><br><small>Confirmado: <?=e(date('d/m/Y H:i:s',strtotime($t['confirmed_at'])))?></small><?php endif; ?>
                 <?php if($t['integration_message']): ?><br><small><?=e($t['integration_message'])?></small><?php endif; ?>
+
+            </td>
+            <td class="visitor-qr-cell">
+                <?php if($qrReady): ?><button type="button" class="visitor-qr-trigger" data-qr-src="<?=e($qrImage)?>" data-qr-name="<?=e($t['first_name'].' '.$t['last_name'])?>" aria-label="Ampliar QR Code oficial"><img class="visitor-qr-image" src="<?=e($qrImage)?>" alt="QR Code oficial de acesso"></button>
+                <?php elseif($t['integration_state']==='confirmed'): ?><small>QR oficial indisponível</small>
+                <?php else: ?><small>Aguardando confirmação</small><?php endif; ?>
             </td>
         </tr>
         <?php endforeach; ?>
         </tbody></table></div>
+        <div class="visitor-qr-modal" id="visitorQrModal" hidden>
+            <section class="visitor-qr-dialog" role="dialog" aria-modal="true" aria-labelledby="visitorQrTitle">
+                <button type="button" class="visitor-qr-close" aria-label="Fechar QR Code">&times;</button>
+                <h2 id="visitorQrTitle">QR Code do ingresso</h2>
+                <img id="visitorQrLarge" class="visitor-qr-large" src="" alt="QR Code oficial ampliado">
+                <p id="visitorQrGuest"></p>
+            </section>
+        </div>
+        <script>
+        (() => {
+            const modal = document.getElementById('visitorQrModal');
+            const image = document.getElementById('visitorQrLarge');
+            const guest = document.getElementById('visitorQrGuest');
+            const closeButton = modal.querySelector('.visitor-qr-close');
+            let previousTrigger = null;
+
+            function closeModal() {
+                modal.hidden = true;
+                document.body.classList.remove('visitor-qr-modal-open');
+                if (previousTrigger) previousTrigger.focus();
+            }
+
+            document.querySelectorAll('.visitor-qr-trigger').forEach((button) => {
+                button.addEventListener('click', () => {
+                    previousTrigger = button;
+                    image.src = button.dataset.qrSrc;
+                    guest.textContent = button.dataset.qrName || '';
+                    modal.hidden = false;
+                    document.body.classList.add('visitor-qr-modal-open');
+                    closeButton.focus();
+                });
+            });
+
+            closeButton.addEventListener('click', closeModal);
+            modal.addEventListener('click', (event) => {
+                if (event.target === modal) closeModal();
+            });
+            document.addEventListener('keydown', (event) => {
+                if (event.key === 'Escape' && !modal.hidden) closeModal();
+            });
+        })();
+        </script>
         <?php adminFoot();exit;
     }
 

@@ -28,6 +28,33 @@ function installed(): bool {
     return is_file(LOCAL_CONFIG_FILE) && is_file(INSTALL_LOCK_FILE);
 }
 
+// Secure session cookies are ignored over HTTP. Redirect the public site to
+// its configured HTTPS origin before opening a session, while leaving local
+// development hosts available over HTTP.
+if (PHP_SAPI !== 'cli' && (bool)cfg('app.session_secure', true)) {
+    $appUrl = parse_url((string)cfg('app.url', ''));
+    $appHost = strtolower((string)($appUrl['host'] ?? ''));
+    $requestHost = strtolower((string)($_SERVER['HTTP_HOST'] ?? ''));
+    $requestHostOnly = preg_replace('/:\\d+$/', '', $requestHost) ?? $requestHost;
+    $isLocalHost = in_array($requestHostOnly, ['localhost', '127.0.0.1', '::1', '[::1]'], true)
+        || str_ends_with($requestHostOnly, '.localhost');
+    $https = strtolower((string)($_SERVER['HTTPS'] ?? ''));
+    $forwardedProto = strtolower(trim(explode(',', (string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''))[0]));
+    $isHttps = ($https !== '' && $https !== 'off' && $https !== '0')
+        || (int)($_SERVER['SERVER_PORT'] ?? 0) === 443
+        || strtolower((string)($_SERVER['REQUEST_SCHEME'] ?? '')) === 'https'
+        || $forwardedProto === 'https';
+
+    if (!$isHttps && !$isLocalHost && $appHost !== '') {
+        $configuredPort = (int)($appUrl['port'] ?? 0);
+        $port = $configuredPort > 0 && !in_array($configuredPort, [80, 443], true) ? ':'.$configuredPort : '';
+        $requestUri = (string)($_SERVER['REQUEST_URI'] ?? '/');
+        if ($requestUri === '' || $requestUri[0] !== '/') $requestUri = '/';
+        header('Location: https://'.$appHost.$port.$requestUri, true, $_SERVER['REQUEST_METHOD'] === 'POST' ? 303 : 301);
+        exit;
+    }
+}
+
 if (PHP_SAPI !== 'cli' && !installed()) {
     $script = basename((string)($_SERVER['SCRIPT_NAME'] ?? ''));
     if ($script !== 'install.php') {

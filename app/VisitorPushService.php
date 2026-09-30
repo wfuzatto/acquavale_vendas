@@ -23,7 +23,13 @@ final class VisitorPushService
 
     public function configured(): bool
     {
-        return $this->url!=='' && $this->secret!=='';
+        $parts=parse_url($this->url);
+        return $this->url!==''
+            && $this->secret!==''
+            && strlen($this->secret)>=32
+            && is_array($parts)
+            && in_array(strtolower((string)($parts['scheme']??'')),['http','https'],true)
+            && trim((string)($parts['host']??''))!=='';
     }
 
     public function dispatchOrder(int $orderId,bool $forceResend=false): array
@@ -108,6 +114,7 @@ final class VisitorPushService
             $tickets=$s->fetchAll();
 
             foreach ($tickets as &$ticket) {
+                $ticket['status']=$ticket['ticket_status'];
                 $ticket['photo_url']=\absolute_url('api.php?action=visitor-photo&visitor_id='.(int)$ticket['visitor_id']);
             }
             unset($ticket);
@@ -174,7 +181,8 @@ final class VisitorPushService
         } catch (Throwable $e) {
             \db()->prepare(
                 "UPDATE acquavale_vendas_orders
-                 SET integration_push_last_error=?,updated_at=NOW()
+                 SET integration_status=IF(integration_status='processed','processed','error'),
+                     integration_push_last_error=?,updated_at=NOW()
                  WHERE id=?"
             )->execute([mb_substr($e->getMessage(),0,1000),$orderId]);
             throw $e;
@@ -184,11 +192,16 @@ final class VisitorPushService
     public function dispatchPending(int $limit=20): array
     {
         $limit=max(1,min(100,$limit));
+        $retryMinutes=max(1,(int)\cfg('api.claim_ttl_minutes',10));
         $s=\db()->query(
             "SELECT id
              FROM acquavale_vendas_orders
              WHERE status='paid'
-               AND integration_status IN ('pending','claimed','error')
+               AND (
+                    integration_status='pending'
+                    OR (integration_status='error' AND (integration_push_last_at IS NULL OR integration_push_last_at<DATE_SUB(NOW(),INTERVAL {$retryMinutes} MINUTE)))
+                    OR (integration_status='claimed' AND integration_claimed_at<DATE_SUB(NOW(),INTERVAL {$retryMinutes} MINUTE))
+               )
              ORDER BY COALESCE(integration_push_last_at,'1970-01-01'),id
              LIMIT {$limit}"
         );

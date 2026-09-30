@@ -28,6 +28,10 @@ Extensões necessárias:
 - json
 - session
 
+Ative **PHP-FPM** para o domínio de vendas no cPanel. Após registrar o pagamento, PHP-FPM envia o redirecionamento ao cliente e inicia imediatamente o webhook para o Vale Visitor. Assim o cliente segue para os QR Codes sem aguardar o sistema de catracas. Mantenha o cron ativo para repetir envios pendentes ou recuperar pedidos quando o serviço estiver indisponível.
+
+Sem PHP-FPM, o envio imediato é omitido para preservar a resposta rápida; o próximo envio depende do cron, que roda a cada minuto quando configurado. Confirme que PHP-FPM está ativado para o domínio usado pelos clientes.
+
 ## 2. MySQL
 
 No cPanel:
@@ -57,6 +61,8 @@ Abra:
 `https://SEU_DOMINIO/install.php`
 
 Informe banco, usuário, senha MySQL e crie a conta administrativa.
+
+Defina `app.url` com a origem HTTPS e o caminho público corretos (por exemplo, `https://exemplo.com.br/sites/acquavale/public_html`) e mantenha `app.session_secure` como `true`. O bootstrap redireciona o domínio público de HTTP para HTTPS antes de abrir a sessão; `localhost` continua disponível para desenvolvimento.
 
 O instalador:
 - testa os requisitos PHP;
@@ -173,13 +179,17 @@ Configure em `config/config.local.php`:
 ],
 ```
 
+O certificado do receiver precisa ser válido para o hostname configurado, apresentar a cadeia completa e usar uma chave aceita pelo OpenSSL atual (RSA de pelo menos 2048 bits ou ECDSA equivalente). Mantenha `tls_verify` habilitado; não use HTTPS com certificado fraco ou autoassinado.
+
+O pull de contingência autentica em `api.php` com `Authorization: Bearer ...`. A chave em `visitor/config.local.php` (`VALE_AQV_API_KEY`) precisa ser exatamente igual a `api.key` do **servidor de vendas online**. Pedidos pagos cujo push falhou ficam em `error` e passam a ser elegíveis para `sale-next`, permitindo que o worker local os recupere assim que a chave estiver correta.
+
 A entrega usa:
 - JSON por HTTPS;
 - `X-AQV-Timestamp`;
 - `X-AQV-Delivery-Id`;
 - `X-AQV-Signature: sha256=...`.
 
-Se o Vale Visitor estiver offline, o pagamento não é revertido. O pedido permanece pendente/claimed e pode ser reenviado pelo cron:
+Se o Vale Visitor estiver offline, o pagamento não é revertido. A falha do push fica registrada como `error`, estado que o worker local também pode buscar em `sale-next`; o cron repete tentativas do push após o intervalo de claim:
 
 ```bash
 php /home/SEU_USUARIO/acquavale_vendas/scripts/dispatch_visitor.php

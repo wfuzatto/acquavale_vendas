@@ -32,6 +32,7 @@ try {
              WHERE status='paid'
                AND (
                     integration_status='pending'
+                    OR integration_status='error'
                     OR (integration_status='claimed' AND integration_claimed_at<?)
                )
              ORDER BY id
@@ -114,6 +115,14 @@ try {
             'sale'=>[
                 'id'=>(int)$o['id'],
                 'order_code'=>$o['order_code'],
+                'reservation'=>[
+                    'code'=>$o['expresso_reservation_code'] ?? null,
+                    'id'=>$o['expresso_reservation_id'] ?? null,
+                    'guest_name'=>$o['expresso_guest_name'] ?? null,
+                    'checkin'=>$o['expresso_checkin_date'] ?? null,
+                    'checkout'=>$o['expresso_checkout_date'] ?? null,
+                    'uh'=>$o['expresso_uh'] ?? null,
+                ],
                 'buyer_email'=>$o['buyer_email'],
                 'buyer_phone'=>$o['buyer_phone'],
                 'total'=>(float)$o['total'],
@@ -142,17 +151,22 @@ try {
         }
 
         $s=$pdo->prepare(
-            "SELECT t.id
+            "SELECT t.id,o.integration_claim_consumer
              FROM acquavale_vendas_tickets t
              JOIN acquavale_vendas_orders o ON o.id=t.order_id
              WHERE o.order_code=? AND t.ticket_code=? AND o.status='paid'
              LIMIT 1"
         );
         $s->execute([$orderCode,$ticketCode]);
-        $ticketId=(int)($s->fetchColumn() ?: 0);
+        $ticketRow=$s->fetch();
+        $ticketId=(int)($ticketRow['id'] ?? 0);
 
         if ($ticketId<1) {
             json_response(['ok'=>false,'error'=>'ticket_not_found'],404);
+        }
+        if (!empty($ticketRow['integration_claim_consumer'])
+            && (string)$ticketRow['integration_claim_consumer']!==$consumer) {
+            json_response(['ok'=>false,'error'=>'claim_consumer_mismatch'],409);
         }
 
         $details=$in['details']??null;
@@ -229,11 +243,6 @@ try {
             json_response(['ok'=>true,'already_processed'=>true]);
         }
 
-        if (!hash_equals((string)$o['integration_claim_token'],$claim)) {
-            $pdo->rollBack();
-            json_response(['ok'=>false,'error'=>'invalid_claim'],409);
-        }
-
         if ((string)($o['integration_claim_consumer']??'')!==$consumer) {
             $pdo->rollBack();
             json_response(['ok'=>false,'error'=>'claim_consumer_mismatch'],409);
@@ -263,6 +272,10 @@ try {
                 'total'=>$total,
             ],409);
         }
+
+        // Claim tokens can be renewed while HikCentral is finishing a ticket.
+        // Allow the same consumer to ACK a stale claim only after every ticket
+        // is confirmed; consumer isolation still blocks other integrations.
 
         $pdo->prepare(
             "INSERT INTO acquavale_vendas_integration_receipts(order_id,consumer,external_reference,processed_at)

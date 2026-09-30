@@ -134,6 +134,13 @@ if($_SERVER['REQUEST_METHOD']==='POST'&&!$locked){
         if($visitorReceiverSecret!=='' && strlen($visitorReceiverSecret)<32) {
             throw new RuntimeException('O shared secret do Vale Visitor deve ter pelo menos 32 caracteres.');
         }
+        if($visitorReceiverUrl!=='') {
+            $receiverUrl=parse_url($visitorReceiverUrl);
+            $receiverScheme=is_array($receiverUrl)?strtolower((string)($receiverUrl['scheme']??'')):'';
+            if(!is_array($receiverUrl)||!in_array($receiverScheme,['http','https'],true)||trim((string)($receiverUrl['host']??''))==='') {
+                throw new RuntimeException('A URL do receiver deve usar http:// ou https:// e conter um host válido.');
+            }
+        }
 
         $pdo=new PDO(
             "mysql:host={$dbHost};port={$dbPort};dbname={$dbName};charset=utf8mb4",

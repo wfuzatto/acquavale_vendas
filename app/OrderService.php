@@ -342,14 +342,27 @@ final class OrderService
 
         $pdo->commit();
 
-        // Payment confirmation must never fail just because the local receiver is
-        // temporarily offline. Try an immediate push and let the cron dispatcher
-        // retry any pending/claimed order afterwards.
-        try {
-            (new VisitorPushService())->dispatchOrder($orderId);
-        } catch (Throwable $e) {
-            error_log('Vale Visitor push after payment: '.$e->getMessage());
-        }
+        // The payment POST redirects immediately. Finish sending that response
+        // before using this request's FPM worker for the real-time visitor push.
+        // If FPM is unavailable, leave the durable pending order to the cron.
+        register_shutdown_function(static function () use ($orderId): void {
+            if (!function_exists('fastcgi_finish_request')) {
+                return;
+            }
+
+            ignore_user_abort(true);
+            fastcgi_finish_request();
+
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
+
+            try {
+                (new VisitorPushService())->dispatchOrder($orderId);
+            } catch (Throwable $e) {
+                error_log('Vale Visitor push after payment: '.$e->getMessage());
+            }
+        });
     }
 
     public function getOrderByCode(string $code): ?array
@@ -375,10 +388,13 @@ final class OrderService
                 v.phone,
                 v.document_type,
                 v.document_number,
-                p.name AS product_name
+                p.name AS product_name,
+                ti.state AS integration_state,
+                ti.details AS integration_details
              FROM acquavale_vendas_tickets t
              JOIN acquavale_vendas_visitors v ON v.id=t.visitor_id
              JOIN acquavale_vendas_products p ON p.id=t.product_id
+             LEFT JOIN acquavale_vendas_ticket_integrations ti ON ti.ticket_id=t.id AND ti.consumer='vale-visitor'
              WHERE t.order_id=?
              ORDER BY t.id"
         );
