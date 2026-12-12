@@ -23,9 +23,34 @@ try {
         $consumer=trim((string)($in['consumer']??'vale-visitor')) ?: 'vale-visitor';
         $ttl=max(1,(int)cfg('api.claim_ttl_minutes',10));
         $cutoff=date('Y-m-d H:i:s',time()-($ttl*60));
+        $requestId=trim((string)($in['request_id']??''));
+        if ($requestId!=='' && !preg_match('/^[a-f0-9]{64}$/D',$requestId)) {
+            json_response(['ok'=>false,'error'=>'invalid_request_id'],422);
+        }
 
         $pdo->beginTransaction();
+        $receipt=null;
+        $o=null;
+        if ($requestId!=='') {
+            $receiptQuery=$pdo->prepare('SELECT * FROM acquavale_vendas_pull_receipts WHERE request_id=? FOR UPDATE');
+            $receiptQuery->execute([$requestId]);
+            $receipt=$receiptQuery->fetch();
+            if ($receipt) {
+                if ($receipt['consumer']!==$consumer) {
+                    $pdo->rollBack();
+                    json_response(['ok'=>false,'error'=>'claim_consumer_mismatch'],409);
+                }
+                $replay=$pdo->prepare("SELECT * FROM acquavale_vendas_orders WHERE id=? AND status='paid' FOR UPDATE");
+                $replay->execute([$receipt['order_id']]);
+                $o=$replay->fetch();
+                if (!$o || $o['integration_claim_consumer']!==$consumer) {
+                    $pdo->rollBack();
+                    json_response(['ok'=>false,'error'=>'claim_no_longer_available'],409);
+                }
+            }
+        }
 
+        if (!$receipt) {
         $s=$pdo->prepare(
             "SELECT *
              FROM acquavale_vendas_orders
@@ -41,13 +66,15 @@ try {
         );
         $s->execute([$cutoff]);
         $o=$s->fetch();
+        }
 
         if (!$o) {
             $pdo->commit();
             json_response(['ok'=>true,'sale'=>null]);
         }
 
-        $claim=bin2hex(random_bytes(32));
+        $claim=$receipt ? (string)$receipt['claim_token'] : bin2hex(random_bytes(32));
+        if (!$receipt) {
         $pdo->prepare(
             "UPDATE acquavale_vendas_orders
              SET integration_status='claimed',
@@ -57,6 +84,11 @@ try {
                  updated_at=NOW()
              WHERE id=?"
         )->execute([$claim,$consumer,$o['id']]);
+        if ($requestId!=='') {
+            $pdo->prepare('INSERT INTO acquavale_vendas_pull_receipts(request_id,consumer,order_id,claim_token) VALUES(?,?,?,?)')
+                ->execute([$requestId,$consumer,$o['id'],$claim]);
+        }
+        }
 
         $s=$pdo->prepare("SELECT * FROM acquavale_vendas_order_items WHERE order_id=? ORDER BY id");
         $s->execute([$o['id']]);
@@ -174,24 +206,49 @@ try {
             json_response(['ok'=>false,'error'=>'details_must_be_object'],422);
         }
 
+        $qrImage=(string)($details['access_credential']['qr_image']??'');
+        if ($state==='confirmed' || $qrImage!=='') {
+            $qrBytes=str_starts_with($qrImage,'data:image/png;base64,')
+                ? base64_decode(substr($qrImage,22),true) : false;
+            $qrInfo=is_string($qrBytes) && strlen($qrBytes)<=524288 ? @getimagesizefromstring($qrBytes) : false;
+            if (!is_string($qrBytes) || ($qrInfo['mime']??'')!=='image/png') {
+                json_response(['ok'=>false,'error'=>'official_qr_required'],422);
+            }
+        }
+
         $externalReservationId=trim((string)($in['external_reservation_id']??'')) ?: null;
         $hcpVisitorId=trim((string)($in['hcp_visitor_id']??'')) ?: null;
         $hcpReference=trim((string)($in['hcp_reference']??'')) ?: null;
         $message=trim((string)($in['message']??'')) ?: null;
         $confirmedAt=$state==='confirmed' ? date('Y-m-d H:i:s') : null;
 
+        $pdo->beginTransaction();
+        $ticketLock=$pdo->prepare('SELECT id FROM acquavale_vendas_tickets WHERE id=? FOR UPDATE');
+        $ticketLock->execute([$ticketId]);
+        $previous=$pdo->prepare('SELECT details,qr_credential FROM acquavale_vendas_ticket_integrations WHERE ticket_id=? AND consumer=?');
+        $previous->execute([$ticketId,$consumer]);
+        $previousRow=$previous->fetch() ?: [];
+        $oldDetails=json_decode((string)($previousRow['details']??''),true);
+        $oldCredential=json_decode((string)($previousRow['qr_credential']??''),true) ?: ($oldDetails['access_credential']??null);
+        if ($qrImage==='' && AcquaVale\TicketPresentation::validQr($oldCredential['qr_image']??null)) {
+            $details ??= [];
+            $details['access_credential']=$oldCredential;
+        }
+        $credential=$details['access_credential']??null;
+
         $s=$pdo->prepare(
             "INSERT INTO acquavale_vendas_ticket_integrations
-                (ticket_id,consumer,state,external_reservation_id,hcp_visitor_id,hcp_reference,message,details,last_attempt_at,confirmed_at,created_at,updated_at)
+                (ticket_id,consumer,state,external_reservation_id,hcp_visitor_id,hcp_reference,message,details,qr_credential,last_attempt_at,confirmed_at,created_at,updated_at)
              VALUES
-                (?,?,?,?,?,?,?,?,NOW(),?,NOW(),NOW())
+                (?,?,?,?,?,?,?,?,?,NOW(),?,NOW(),NOW())
              ON DUPLICATE KEY UPDATE
-                state=VALUES(state),
+                details=IF(state='confirmed' AND VALUES(state)<>'confirmed',details,COALESCE(VALUES(details),details)),
+                qr_credential=IF(state='confirmed' AND VALUES(state)<>'confirmed',qr_credential,COALESCE(VALUES(qr_credential),qr_credential)),
                 external_reservation_id=COALESCE(VALUES(external_reservation_id),external_reservation_id),
                 hcp_visitor_id=COALESCE(VALUES(hcp_visitor_id),hcp_visitor_id),
                 hcp_reference=COALESCE(VALUES(hcp_reference),hcp_reference),
-                message=VALUES(message),
-                details=VALUES(details),
+                state=IF(state='confirmed' AND VALUES(state)<>'confirmed',state,VALUES(state)),
+                message=IF(state='confirmed' AND VALUES(state)<>'confirmed',message,VALUES(message)),
                 last_attempt_at=NOW(),
                 confirmed_at=CASE WHEN VALUES(state)='confirmed' THEN COALESCE(confirmed_at,VALUES(confirmed_at)) ELSE confirmed_at END,
                 updated_at=NOW()"
@@ -206,13 +263,22 @@ try {
             $hcpReference,
             $message,
             $details===null ? null : json_encode($details,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES),
+            $credential===null ? null : json_encode($credential,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES),
             $confirmedAt,
         ]);
 
+        $saved=$pdo->prepare('SELECT state,details FROM acquavale_vendas_ticket_integrations WHERE ticket_id=? AND consumer=?');
+        $saved->execute([$ticketId,$consumer]);
+        $savedRow=$saved->fetch() ?: [];
+        $savedDetails=json_decode((string)($savedRow['details']??''),true);
+        $savedQr=(string)($savedDetails['access_credential']['qr_image']??'');
+        $savedBytes=str_starts_with($savedQr,'data:image/png;base64,') ? base64_decode(substr($savedQr,22),true) : false;
+        $pdo->commit();
         json_response([
             'ok'=>true,
             'ticket_code'=>$ticketCode,
-            'state'=>$state,
+            'state'=>$savedRow['state']??$state,
+            'qr_sha256'=>is_string($savedBytes) ? hash('sha256',$savedBytes) : null,
             'confirmed_at'=>$confirmedAt,
         ]);
     }
@@ -249,26 +315,34 @@ try {
         }
 
         $count=$pdo->prepare(
-            "SELECT
-                COUNT(*) total,
-                SUM(CASE WHEN ti.state='confirmed' THEN 1 ELSE 0 END) confirmed
+            "SELECT ti.state,ti.details
              FROM acquavale_vendas_tickets t
              LEFT JOIN acquavale_vendas_ticket_integrations ti
                     ON ti.ticket_id=t.id AND ti.consumer=?
-             WHERE t.order_id=?"
+             WHERE t.order_id=? ORDER BY t.id"
         );
         $count->execute([$consumer,$o['id']]);
-        $status=$count->fetch() ?: ['total'=>0,'confirmed'=>0];
+        $ticketStates=$count->fetchAll();
+        $total=count($ticketStates);
+        $confirmed=0;
+        $qrReceived=0;
+        foreach ($ticketStates as $ticketState) {
+            if (($ticketState['state']??'')!=='confirmed') continue;
+            $confirmed++;
+            $details=json_decode((string)($ticketState['details']??''),true);
+            $qrImage=(string)($details['access_credential']['qr_image']??'');
+            $qrBytes=str_starts_with($qrImage,'data:image/png;base64,') ? base64_decode(substr($qrImage,22),true) : false;
+            $qrInfo=is_string($qrBytes) && strlen($qrBytes)<=524288 ? @getimagesizefromstring($qrBytes) : false;
+            if (is_string($qrBytes) && ($qrInfo['mime']??'')==='image/png') $qrReceived++;
+        }
 
-        $total=(int)$status['total'];
-        $confirmed=(int)$status['confirmed'];
-
-        if ($total<1 || $confirmed!==$total) {
+        if ($total<1 || $confirmed!==$total || $qrReceived!==$total) {
             $pdo->rollBack();
             json_response([
                 'ok'=>false,
-                'error'=>'hikcentral_confirmation_incomplete',
+                'error'=>$confirmed!==$total ? 'hikcentral_confirmation_incomplete' : 'official_qr_delivery_incomplete',
                 'confirmed'=>$confirmed,
+                'qr_received'=>$qrReceived,
                 'total'=>$total,
             ],409);
         }

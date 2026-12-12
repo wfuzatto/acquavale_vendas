@@ -13,7 +13,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.3'
-          extensions: curl
+          extensions: curl, pdo_sqlite
       - name: Lint PHP
         run: find app config public_html tests scripts -name '*.php' -print0 | xargs -0 -n1 php -l
       - name: Autoload smoke test
@@ -26,3 +26,14 @@ jobs:
           trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
           sleep 1
           AQV_TEST_API_URL=http://127.0.0.1:18081 php tests/reservation_service_test.php
+      - name: Confirmed QR delivery tests
+        run: |
+          php tests/ticket_delivery_test.php
+          node tests/ticket_delivery_ui_test.js
+      - name: Reservation summary UI tests
+        run: |
+          node tests/reservation_summary_ui_test.js
+          php tests/reservation_cart_limit_test.php
+          php tests/reservation_quota_test.php
+          php tests/order_quota_integration_test.php
+          node tests/reservation_policy_test.js

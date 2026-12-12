@@ -46,30 +46,42 @@ final class ExpressoReservationService
             $timeout,
             'consultar a reserva'
         );
+        $data=$this->reservationData($response);
+        $failed=in_array(strtolower($this->read($response,['status'])),['fail','error'],true);
+        $hasIdentity=$this->read($data,['reserva_id','reservation_id','id','numero_reserva','reservation_code'])!=='';
+        $byLocator=false;
+        // Expresso distinguishes numero_reserva (e.g. RES...) from the numeric
+        // numero_localizador. Keep legacy numeric reservation codes working first.
+        if (ctype_digit($reservationCode) && ($failed || !$hasIdentity)) {
+            $response=$this->postJson(
+                (string)\cfg('expresso.reservation_url','https://vale.expresso.app/api/reserva'),
+                ['token'=>$token,'numero_localizador'=>$reservationCode],
+                $timeout,
+                'consultar pelo localizador'
+            );
+            $data=$this->reservationData($response);
+            $byLocator=true;
+        }
         if (in_array(strtolower($this->read($response,['status'])),['fail','error'],true)) {
-            throw new RuntimeException('A API Expresso não confirmou a reserva informada.');
+            throw new RuntimeException('A API Expresso não confirmou a reserva ou o localizador informado.');
         }
 
-        $data=$response;
-        foreach (['data','reserva'] as $key) {
-            if (isset($response[$key]) && is_array($response[$key])) {
-                $data=$response[$key];
-                break;
-            }
-        }
         $id=$this->read($data,['reserva_id','reservation_id','id']);
         $code=$this->read($data,['numero_reserva','reservation_code','reserva','reservation','codigo','code']);
+        $locator=$this->read($data,['numero_localizador']);
         $guestName=$this->read($data,['hospede_nome','nome_hospede_principal','hospede_principal','guest_name','nome']);
         if ($id==='' && $code==='') {
             throw new RuntimeException('A resposta da API Expresso não contém uma reserva válida.');
         }
-        if ($code!=='' && $code!==$reservationCode) {
+        if (($code!=='' || $byLocator) && $code!==$reservationCode && $locator!==$reservationCode) {
             throw new RuntimeException('A API Expresso retornou uma reserva diferente da solicitada.');
         }
 
         return [
             'reservation_id'=>$id,
             'reservation_code'=>$code!=='' ? $code : $reservationCode,
+            'reservation_locator'=>$locator,
+            'lookup_code'=>$reservationCode,
             'guest_name'=>$guestName,
             'guest_cpf'=>$this->read($data,['hospede_cpf','cpf','guest_cpf']),
             'checkin_date'=>$this->read($data,['data_checkin','checkin','checkin_date']),
@@ -82,6 +94,14 @@ final class ExpressoReservationService
             'source'=>'expresso_api',
             'verified_at'=>date(DATE_ATOM),
         ];
+    }
+
+    private function reservationData(array $response): array
+    {
+        foreach (['data','reserva'] as $key) {
+            if (isset($response[$key]) && is_array($response[$key])) return $response[$key];
+        }
+        return $response;
     }
 
     private function postJson(string $url,array $payload,int $timeout,string $operation): array

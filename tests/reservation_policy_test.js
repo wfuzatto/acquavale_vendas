@@ -1,0 +1,18 @@
+const assert = require('node:assert/strict');
+const policy = require('../public_html/assets/js/reservation-policy.js');
+const products = {1:{product_type:'ticket',duration_days:1},2:{product_type:'ticket',duration_days:2}};
+const a = {product_id:1,document_type:'CPF',document_number:'TEST-A',entry_date:'2030-10-25'};
+const a2 = {...a,entry_date:'2030-10-26'};
+const b = {...a,document_number:'TEST-B'};
+const b2 = {...b,entry_date:'2030-10-26'};
+const multi = {...b,product_id:2};
+assert.equal(policy.validate(2,4,products,{1:2,2:1},[a,a2,multi]),null);
+assert.equal(policy.validate(2,4,products,{1:4},[a,a2,b,b2]),null);
+assert.equal(policy.validate(2,4,products,{1:1,2:1},[a,multi]),null);
+assert.match(policy.validate(1,2,products,{1:1,2:1},[a,{...a2,product_id:2}]),/saldo/);
+assert.match(policy.validate(2,4,products,{1:2},[a,a]),/sobrepostos/);
+assert.match(policy.validate(2,4,products,{1:3},[a,b,{...a2,document_number:'TEST-C'}]),/hóspede/);
+assert.match(policy.validate(2,4,products,{1:1},[multi]),/carrinho/);
+assert.match(policy.validate(2,4,products,{1:2},[a]),/quantidade/);
+assert.match(policy.validate(2,4,products,{1:1},[{...a,entry_date:'2030-02-30'}]),/data/);
+console.log('PASS: browser holder assignment policy, mixed durations and overlaps.');

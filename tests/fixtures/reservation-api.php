@@ -26,13 +26,29 @@ if ($path==='/token') {
     return;
 }
 if ($path==='/reservation') {
-    if ($_SERVER['REQUEST_METHOD']!=='POST' || ($input['token']??'')!=='fixture-token' || ($input['numero_reserva']??'')!=='2505371') {
+    $locatorCase=str_starts_with($case,'locator');
+    $validQuery=($input['numero_reserva']??'')==='2505371'
+        || ($input['numero_localizador']??'')==='2505371'
+        || ($locatorCase && ($input['numero_reserva']??'')==='RES-TEST-123');
+    if ($_SERVER['REQUEST_METHOD']!=='POST' || ($input['token']??'')!=='fixture-token' || !$validQuery
+        || (isset($input['numero_reserva']) && isset($input['numero_localizador']))) {
         http_response_code(400);
         echo json_encode(['error'=>'invalid_reservation_contract']);
         return;
     }
     $data=['reserva_id'=>123,'numero_reserva'=>'2505371','hospede_nome'=>'Visitante de teste',
         'data_checkin'=>'2030-01-15','data_checkout'=>'2030-01-17','adultos'=>2,'criancas'=>0,'uh'=>'101'];
+    if ($locatorCase) {
+        if (($input['numero_reserva']??'')==='2505371') {
+            echo json_encode($case==='locator-empty' ? ['reserva'=>[]] : ['status'=>'fail','msg'=>'Not found']);
+            return;
+        }
+        $data['numero_reserva']='RES-TEST-123';
+        $data['numero_localizador']='2505371';
+        if ($case==='locator-wrong') $data['numero_localizador']='9999999';
+        if ($case==='locator-missing') unset($data['numero_localizador']);
+        if ($case==='locator-id-only') unset($data['numero_reserva'],$data['numero_localizador']);
+    }
     if ($case==='wrong-code') $data['numero_reserva']='9999999';
     if ($case==='empty-data') $data=[];
     if ($case==='invalid-fields') $data['hospede_nome']=['unexpected'=>'array'];
@@ -40,7 +56,7 @@ if ($path==='/reservation') {
     echo json_encode(match ($case) {
         'fail'=>['status'=>'fail','msg'=>'Private upstream detail'],
         'root'=>$data,
-        'reserva'=>['reserva'=>$data],
+        'reserva','locator','locator-empty'=>['reserva'=>$data],
         default=>['data'=>$data],
     });
     return;

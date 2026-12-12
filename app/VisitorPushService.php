@@ -120,7 +120,8 @@ final class VisitorPushService
             unset($ticket);
 
             $payload=[
-                'version'=>1,
+                'version'=>2,
+                'credential_contract'=>'hikcentral-qr-v1',
                 'event'=>'sale.paid',
                 'consumer'=>$this->consumer,
                 'order'=>[
@@ -191,6 +192,9 @@ final class VisitorPushService
 
     public function dispatchPending(int $limit=20): array
     {
+        if (\cfg('visitor_receiver.transport','push')==='pull') {
+            return ['processed'=>0,'accepted'=>0,'errors'=>[],'transport'=>'pull'];
+        }
         $limit=max(1,min(100,$limit));
         $retryMinutes=max(1,(int)\cfg('api.claim_ttl_minutes',10));
         $s=\db()->query(

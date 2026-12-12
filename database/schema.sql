@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS acquavale_vendas_ticket_integrations (
  external_reservation_id VARCHAR(190) NULL,
  hcp_visitor_id VARCHAR(190) NULL,
  hcp_reference VARCHAR(190) NULL,
+ qr_credential JSON NULL,
  message TEXT NULL,
  details JSON NULL,
  last_attempt_at DATETIME NULL,

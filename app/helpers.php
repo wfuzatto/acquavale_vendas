@@ -87,3 +87,78 @@ function normalize_document(string $v): string {
 function client_ip(): string {
     return $_SERVER['REMOTE_ADDR'] ?? 'unknown';
 }
+
+function reservation_guest_count(array $reservation): int {
+    $explicit=(int)preg_replace('/[^0-9]/','',(string)($reservation['guest_count']??''));
+    if ($explicit>0) return $explicit;
+    $adults=(int)preg_replace('/[^0-9]/','',(string)($reservation['adults']??''));
+    $children=(int)preg_replace('/[^0-9]/','',(string)($reservation['children']??''));
+    return max(0,$adults+$children);
+}
+
+function reservation_date(mixed $value): ?DateTimeImmutable {
+    $raw=trim((string)$value);
+    foreach (['!Y-m-d','!d/m/Y','!Y-m-d H:i:s'] as $format) {
+        $date=DateTimeImmutable::createFromFormat($format,$format==='!Y-m-d H:i:s' ? $raw : substr($raw,0,10));
+        $errors=DateTimeImmutable::getLastErrors();
+        if ($date && ($errors===false || (is_array($errors) && $errors['warning_count']===0 && $errors['error_count']===0))) return $date;
+    }
+    return null;
+}
+
+function reservation_nights(array $reservation): int {
+    $checkin=reservation_date($reservation['checkin_date']??'');
+    $checkout=reservation_date($reservation['checkout_date']??'');
+    if (!$checkin || !$checkout || $checkout <= $checkin) return 1;
+    return max(1,(int)$checkin->diff($checkout)->days);
+}
+
+function reservation_state(array $reservation): string {
+    $checkin=reservation_date($reservation['checkin_date']??'');
+    $checkout=reservation_date($reservation['checkout_date']??'');
+    if (!$checkin || !$checkout || $checkout <= $checkin) return 'invalid_dates';
+    $today=new DateTimeImmutable('today');
+    if ($checkout <= $today) return 'expired';
+    if ($checkin > $today) return 'future';
+    return 'active';
+}
+
+function reservation_remaining_nights(array $reservation): int {
+    $checkin=reservation_date($reservation['checkin_date']??'');
+    $checkout=reservation_date($reservation['checkout_date']??'');
+    if (!$checkin || !$checkout || $checkout <= $checkin || reservation_state($reservation)==='expired') return 0;
+    $today=new DateTimeImmutable('today');
+    $start=$checkin>$today ? $checkin : $today;
+    return max(0,(int)$start->diff($checkout)->days);
+}
+
+function reservation_ticket_capacity(array $reservation): int {
+    return reservation_guest_count($reservation)*reservation_remaining_nights($reservation);
+}
+
+function product_requires_admission(array $product): bool {
+    return ($product['product_type']??'')==='ticket' || (int)($product['requires_visitor']??0)===1;
+}
+
+function validate_reservation_cart_capacity(array $reservation,array $products,array $quantities): void {
+    $capacity=reservation_ticket_capacity($reservation);
+    if ($capacity<1) {
+        throw new RuntimeException('A reserva não retornou quantidade de pessoas e período válidos.');
+    }
+    if (isset($reservation['available_ticket_days'])) {
+        $capacity=min($capacity,max(0,(int)$reservation['available_ticket_days']));
+        if ($capacity<1) throw new RuntimeException('A reserva não possui saldo de ingressos. Verifique os pedidos já pagos ou aguardando pagamento.');
+    }
+    $days=0;
+    foreach ($quantities as $id=>$quantity) {
+        $product=$products[$id]??null;
+        if (!$product) throw new RuntimeException('Um dos produtos selecionados não está disponível.');
+        if (product_requires_admission($product)) {
+            $duration=max(1,(int)($product['duration_days']??1));
+            $days+=(int)$quantity*$duration;
+        }
+    }
+    if ($days>$capacity) {
+        throw new RuntimeException('A quantidade de ingressos excede o limite da reserva de '.$capacity.' dias-pessoa.');
+    }
+}

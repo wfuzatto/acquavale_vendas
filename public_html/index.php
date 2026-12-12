@@ -5,6 +5,7 @@ require dirname(__DIR__).'/config/bootstrap.php';
 
 use AcquaVale\OrderService;
 use AcquaVale\VisitorPushService;
+use AcquaVale\TicketPresentation;
 
 $service = new OrderService();
 $error = null;
@@ -58,7 +59,7 @@ if ($order && $order['status'] === 'paid') {
     // The confirmation page must use the current callback data in either case.
     $integrationQuery = db()->prepare(
         "SELECT t.id, COALESCE(ti.state,'pending') integration_state,
-                ti.details integration_details
+                ti.details integration_details,ti.qr_credential
          FROM acquavale_vendas_tickets t
          LEFT JOIN acquavale_vendas_ticket_integrations ti
                 ON ti.ticket_id=t.id AND ti.consumer='vale-visitor'
@@ -73,8 +74,20 @@ if ($order && $order['status'] === 'paid') {
         $integration = $ticketIntegrations[(int)$ticket['id']] ?? [];
         $order['tickets'][$ticketIndex]['integration_state'] = $integration['integration_state'] ?? 'pending';
         $order['tickets'][$ticketIndex]['integration_details'] = $integration['integration_details'] ?? null;
+        $order['tickets'][$ticketIndex]['qr_credential'] = $integration['qr_credential'] ?? null;
     }
     header('Cache-Control: private, no-store, max-age=0');
+}
+
+$qrWaitSeconds = 60;
+$paidTimestamp = $order ? strtotime((string)($order['paid_at'] ?? '')) : false;
+$qrWaitRemaining = $paidTimestamp === false ? 0 : max(0, $qrWaitSeconds - max(0, time() - $paidTimestamp));
+if (isset($_GET['ticket_status'])) {
+    if (session_status()===PHP_SESSION_ACTIVE) session_write_close();
+    header('Cache-Control: private, no-store, max-age=0');
+    if (!$order || $order['status']!=='paid') json_response(['ok'=>false,'error'=>'order_not_found'],404);
+    json_response(['ok'=>true,'tickets'=>array_map(
+        fn(array $ticket)=>TicketPresentation::forTicket($ticket,$qrWaitRemaining), $order['tickets'])]);
 }
 
 $products = db()->query("SELECT * FROM acquavale_vendas_products WHERE active=1 ORDER BY sort_order,id")->fetchAll();
@@ -118,6 +131,8 @@ $validatedReservation = (!$order && is_array($sessionReservation))
 $currentStep = $order
     ? ($order['status'] === 'paid' ? 6 : 5)
     : 0;
+
+// The purchase stays complete even when access credentials arrive later.
 
 function renderSteps(int $current, bool $interactive = false): void
 {
@@ -194,10 +209,10 @@ function renderSteps(int $current, bool $interactive = false): void
     <section class="purchase-head">
         <div class="container">
             <span class="eyebrow dark">Pedido <?=e($order['order_code'])?></span>
-            <h1><?= $currentStep === 5 ? 'Pagamento' : 'QR Codes liberados' ?></h1>
+            <h1><?= $currentStep === 5 ? 'Pagamento' : 'Seus ingressos' ?></h1>
             <p><?= $currentStep === 5
                 ? 'Seu pedido já foi criado. Agora falta apenas concluir o pagamento.'
-                : 'Pagamento confirmado. Cada pessoa possui um QR Code individual para o acesso.' ?></p>
+                : 'Pagamento confirmado. Consulte abaixo a disponibilidade do QR Code de cada ingresso.' ?></p>
             <?php renderSteps($currentStep); ?>
         </div>
     </section>
@@ -264,7 +279,7 @@ function renderSteps(int $current, bool $interactive = false): void
             <div class="stage-heading">
                 <span class="stage-kicker">Passo 6</span>
                 <h2>QR Codes e envio</h2>
-                <p>Acompanhe a preparação dos ingressos. O QR Code oficial aparece após a confirmação da integração com o controle de acesso.</p>
+                <p>Seu QR Code aparecerá aqui assim que estiver disponível. Você pode guardar este link e voltar depois.</p>
             </div>
 
             <div class="notice success final-success">
@@ -282,29 +297,34 @@ function renderSteps(int $current, bool $interactive = false): void
                 <?php $readyTicketCount = 0; ?>
                 <?php foreach ($order['tickets'] as $index => $ticket): ?>
                 <?php
-                    $integrationState = $ticket['integration_state'] ?? 'pending';
-                    $details = json_decode((string)($ticket['integration_details'] ?? ''), true);
-                    $qrImage = (string)($details['access_credential']['qr_image'] ?? '');
-                    $qrBytes = str_starts_with($qrImage, 'data:image/png;base64,')
-                        ? base64_decode(substr($qrImage, 22), true) : false;
-                    $qrInfo = is_string($qrBytes) && strlen($qrBytes) <= 524288 ? @getimagesizefromstring($qrBytes) : false;
-                    $integrationConfirmed = $integrationState === 'confirmed';
-                    $qrReady = $integrationConfirmed && ($qrInfo['mime'] ?? '') === 'image/png';
+                    $presentation = TicketPresentation::forTicket($ticket,$qrWaitRemaining);
+                    $integrationState = $presentation['state'];
+                    $integrationConfirmed = $presentation['confirmed'];
+                    $qrImage = $presentation['qr_image'];
+                    $qrReady = $presentation['qr_ready'];
+                    $qrUnavailable = $presentation['unavailable'];
                     if ($qrReady) $readyTicketCount++;
                 ?>
-                <article class="card qr-ticket" data-ready="<?=$qrReady ? '1' : '0'?>">
+                <article class="card qr-ticket" data-ready="<?=$qrReady ? '1' : '0'?>" data-delivery-state="<?=e($integrationState)?>" data-ticket-id="<?=(int)$ticket['id']?>" data-wait-seconds="<?=$qrUnavailable ? 0 : $qrWaitRemaining?>">
                     <div class="qr-ticket-top">
                         <span class="pill">Pessoa <?=($index + 1)?></span>
-                        <span class="status <?=$integrationConfirmed ? 'active' : ''?>"><?=e($integrationConfirmed ? 'Integrado' : ($integrationState === 'failed' ? 'Requer atendimento' : 'Em preparação'))?></span>
+                        <span class="status <?=$qrReady ? ($integrationConfirmed ? 'active' : 'pending') : ''?>"><?=e($qrReady ? ($integrationConfirmed ? 'Integrado' : 'QR recebido') : ($qrUnavailable ? 'QR indisponível' : 'Em preparação'))?></span>
                     </div>
                     <h3><?=e($ticket['first_name'].' '.$ticket['last_name'])?></h3>
                     <p><?=e($ticket['product_name'])?></p>
                     <?php if ($qrReady): ?>
-                    <img src="<?=e($qrImage)?>" width="190" height="190" alt="QR Code oficial do ingresso">
+                    <img class="qr-ticket-image" src="<?=e($qrImage)?>" width="190" height="190" alt="QR Code oficial do ingresso">
                     <?php else: ?>
-                    <p class="muted"><?= $integrationState === 'failed' ? 'Precisamos conferir os dados deste ingresso. Procure o atendimento informando o código abaixo.' : 'Aguardando o QR Code oficial. Atualize esta página para consultar o andamento.' ?></p>
+                    <div class="qr-pending-message" role="status" aria-live="polite">
+                        <p class="muted" data-qr-preparing <?=$qrUnavailable ? 'hidden' : ''?>>Estamos preparando seu QR Code. Não é necessário permanecer nesta página.</p>
+                        <div data-qr-unavailable <?=$qrUnavailable ? '' : 'hidden'?>>
+                            <strong>QR Code indisponível no momento</strong>
+                            <p class="muted">Sua compra está registrada. Não é necessário comprar novamente.</p>
+                            <p class="muted">Consulte este link mais tarde. Se já estiver no parque, procure o atendimento e informe o número do pedido mostrado no início desta página.</p>
+                        </div>
+                    </div>
                     <?php endif; ?>
-                    <div class="ticket-code"><?=e($ticket['ticket_code'])?></div>
+                    <p class="muted qr-delivery-pending" data-delivery-pending <?=$presentation['note']===''?'hidden':''?>><?=e($presentation['note'])?></p>
                     <div class="qr-validity">
                         <span>Entrada</span>
                         <strong><?=e(date('d/m/Y', strtotime($ticket['valid_from'])))?></strong>
@@ -322,7 +342,7 @@ function renderSteps(int $current, bool $interactive = false): void
                     <span class="pill">Envio</span>
                     <h3>Entrega dos ingressos</h3>
                     <p>Contato principal: <strong><?=e($order['buyer_email'])?></strong> · <?=e($order['buyer_phone'])?></p>
-                    <p class="muted">O ponto de integração para disparo por e-mail/WhatsApp ficará conectado aqui, sem alterar a geração dos ingressos.</p>
+                    <p class="muted">Guarde o link deste pedido para consultar seus ingressos. A página verifica automaticamente a disponibilidade dos QR Codes enquanto estiver aberta.</p>
                 </div>
                 <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end">
                     <?php if ((bool)cfg('app.debug',false)): ?>
@@ -342,27 +362,86 @@ function renderSteps(int $current, bool $interactive = false): void
 
     <script>
     (() => {
-        let attempts = 0;
-        async function refreshTickets() {
-            if (!document.querySelector('.qr-ticket[data-ready="0"]') || ++attempts > 120) return;
-            if (!document.hidden) {
-                const controller = new AbortController();
-                const timeout = setTimeout(() => controller.abort(), 10000);
-                try {
-                    const response = await fetch(location.href, {cache: 'no-store', signal: controller.signal});
-                    if (response.ok) {
-                        const page = new DOMParser().parseFromString(await response.text(), 'text/html');
-                        const grid = page.querySelector('.qr-grid');
-                        if (grid) document.querySelector('.qr-grid').replaceWith(grid);
-                        const printButton = page.querySelector('#print-tickets');
-                        if (printButton) document.querySelector('#print-tickets').disabled = printButton.disabled;
-                    }
-                } catch (_) { /* Keep the purchase visible while reconnecting. */ }
-                finally { clearTimeout(timeout); }
+        let refreshTimer;
+        let waitingTimer;
+        let refreshing = false;
+        let retryDelay = 2000;
+        const waitingDeadline = Date.now() + <?= $qrWaitRemaining * 1000 ?>;
+        const fastPollingDeadline = Date.now() + 120000;
+        const statusUrl = new URL(location.href);
+        statusUrl.searchParams.set('ticket_status','1');
+        const pendingTickets = () => document.querySelectorAll('.qr-ticket[data-ready="0"]');
+        const refreshableTickets = () => document.querySelectorAll('.qr-ticket[data-ready="0"], .qr-ticket:not([data-delivery-state="confirmed"])');
+        function updateWaitingMessage() {
+            clearTimeout(waitingTimer);
+            pendingTickets().forEach(ticket => {
+                if (Date.now() < waitingDeadline && Number(ticket.dataset.waitSeconds) > 0) return;
+                ticket.querySelector('[data-qr-preparing]').hidden = true;
+                ticket.querySelector('[data-qr-unavailable]').hidden = false;
+                ticket.querySelector('.status').textContent = 'QR indisponível';
+            });
+            if (pendingTickets().length && Date.now() < waitingDeadline) {
+                waitingTimer = setTimeout(updateWaitingMessage, waitingDeadline - Date.now() + 50);
             }
-            setTimeout(refreshTickets, 5000);
         }
-        setTimeout(refreshTickets, 5000);
+        async function refreshTickets() {
+            clearTimeout(refreshTimer);
+            updateWaitingMessage();
+            if (refreshing || !refreshableTickets().length || document.hidden || !navigator.onLine) return;
+            refreshing = true;
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 8000);
+            try {
+                const response = await fetch(statusUrl, {cache: 'no-store', signal: controller.signal});
+                if (!response.ok) throw new Error('Ticket status unavailable');
+                const payload = await response.json();
+                if (!payload.ok || !Array.isArray(payload.tickets)) throw new Error('Invalid ticket status');
+                const incoming = new Map(payload.tickets.map(ticket => [String(ticket.id), ticket]));
+                refreshableTickets().forEach(ticket => {
+                    const update = incoming.get(ticket.dataset.ticketId);
+                    if (!update) return;
+                    // A delayed response without a QR never erases one already received.
+                    if (ticket.dataset.ready === '1' && !update.qr_ready) return;
+                    ticket.dataset.deliveryState = update.state;
+                    ticket.querySelector('.status').textContent = update.label;
+                    ticket.querySelector('.status').classList.toggle('active', update.qr_ready && update.confirmed);
+                    ticket.querySelector('.status').classList.toggle('pending', update.qr_ready && !update.confirmed);
+                    if (update.qr_ready && typeof update.qr_image === 'string' && update.qr_image.startsWith('data:image/png;base64,')) {
+                        let image = ticket.querySelector('.qr-ticket-image');
+                        if (!image) {
+                            image = document.createElement('img');
+                            image.className = 'qr-ticket-image';
+                            image.width = 190;
+                            image.height = 190;
+                            image.alt = 'QR Code oficial do ingresso';
+                            ticket.querySelector('[data-delivery-pending]').before(image);
+                        }
+                        if (image.getAttribute('src') !== update.qr_image) image.src = update.qr_image;
+                        ticket.dataset.ready = '1';
+                        const pending = ticket.querySelector('.qr-pending-message');
+                        if (pending) pending.hidden = true;
+                    } else if (update.unavailable) {
+                        ticket.dataset.waitSeconds = '0';
+                    }
+                    const note = ticket.querySelector('[data-delivery-pending]');
+                    note.textContent = update.note;
+                    note.hidden = !update.note;
+                });
+                document.querySelector('#print-tickets').disabled = !document.querySelector('.qr-ticket[data-ready="1"]');
+                updateWaitingMessage();
+                retryDelay = Date.now() < fastPollingDeadline ? 2000 : 10000;
+            } catch (_) {
+                retryDelay = Math.min(retryDelay * 2, 10000);
+            } finally {
+                clearTimeout(timeout);
+                refreshing = false;
+                if (refreshableTickets().length) refreshTimer = setTimeout(refreshTickets, retryDelay);
+            }
+        }
+        window.addEventListener('online', refreshTickets);
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshTickets(); });
+        updateWaitingMessage();
+        if (refreshableTickets().length) refreshTimer = setTimeout(refreshTickets, 1000);
     })();
     </script>
     <?php endif; ?>

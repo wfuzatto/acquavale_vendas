@@ -52,6 +52,21 @@ foreach (['ok','root','reserva','id-only','invalid-fields'] as $case) {
 foreach (['null-token','string-null-token','empty-token'] as $case) {
     failsWith($case,'sem um token válido'); $passed++;
 }
+foreach (['locator','locator-empty'] as $case) {
+    configFor($case);
+    $service=new AcquaVale\ReservationService();
+    $r=$service->lookup(' 2505371 ');
+    expect($r['reservation_code']==='RES-TEST-123','Locator must resolve to canonical reservation code');
+    expect($r['reservation_locator']==='2505371' && $r['lookup_code']==='2505371','Lost locator or original query');
+    expect($r['guest_count']===2 && $r['ticket_capacity']===4,'Locator must preserve reservation limits');
+    $revalidated=$service->lookup($r['reservation_code']);
+    expect($revalidated['reservation_id']===$r['reservation_id'],'Checkout revalidation must find the same reservation');
+    expect($revalidated['reservation_code']==='RES-TEST-123','Direct RES lookup must still work');
+    $passed++;
+}
+foreach (['locator-wrong','locator-missing','locator-id-only'] as $case) {
+    failsWith($case,'diferente'); $passed++;
+}
 foreach (['http-error'=>'HTTP 503','invalid-json'=>'JSON inválida','wrong-code'=>'diferente',
     'empty-data'=>'não contém uma reserva válida','fail'=>'não confirmou'] as $case=>$message) {
     failsWith($case,$message); $passed++;
@@ -68,7 +83,7 @@ expect($r['source']==='expresso_api','Auto mode must prefer Expresso when both p
 $GLOBALS['aqv_config']['expresso']['cpf']='';
 $GLOBALS['aqv_config']['expresso']['password']='';
 $r=(new AcquaVale\ReservationService())->lookup('2505371');
-expect($r['source']==='iplate_backend' && $r['guest_count']==='2','Auto mode must fall back to iPlate when Expresso is unavailable'); $passed++;
+expect($r['source']==='iplate_backend' && $r['guest_count']===2,'Auto mode must fall back to iPlate when Expresso is unavailable'); $passed++;
 
 // Explicit provider always takes precedence.
 configFor();

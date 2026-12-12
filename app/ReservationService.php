@@ -26,6 +26,8 @@ final class ReservationService
                 'adults'=>'1',
                 'children'=>'0',
                 'guest_count'=>'1',
+                'nights'=>1,
+                'ticket_capacity'=>1,
                 'uh'=>'DEV',
                 'status'=>'confirmada',
                 'source'=>'development_bypass',
@@ -58,10 +60,26 @@ final class ReservationService
             }
         }
 
-        return match ($provider) {
+        $result=match ($provider) {
             'expresso' => (new ExpressoReservationService())->lookup($reservationCode),
             'iplate' => (new IPlateReservationService())->lookup($reservationCode),
             default => throw new RuntimeException('Provedor de reservas inválido na configuração.'),
         };
+        $state=reservation_state($result);
+        if ($state==='invalid_dates') {
+            throw new RuntimeException('A reserva retornada nao possui datas validas de check-in e check-out.');
+        }
+        if ($state==='expired') {
+            throw new RuntimeException('Esta reserva ja foi encerrada e nao esta mais disponivel para compra de ingressos.');
+        }
+        $result['guest_count']=reservation_guest_count($result);
+        $result['reservation_state']=$state;
+        $result['nights']=reservation_nights($result);
+        $result['days_remaining']=reservation_remaining_nights($result);
+        $result['ticket_capacity']=reservation_ticket_capacity($result);
+        if ($result['guest_count']<1 || $result['ticket_capacity']<1) {
+            throw new RuntimeException('A reserva nao possui hospedes ou diarias disponiveis para compra.');
+        }
+        return $result;
     }
 }

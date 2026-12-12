@@ -23,6 +23,9 @@ return [
         'claim_ttl_minutes' => 10,
     ],
     'visitor_receiver' => [
+        // Use pull when the local worker continuously polls sale-next over HTTPS.
+        // Keep push until that worker is deployed. Both modes require confirmed QR callbacks.
+        'transport' => 'push',
         'url' => 'https://SEU-ENDERECO-PUBLICO/visitor/acquavale_receive.php',
         'shared_secret' => 'SUBSTITUA_POR_UMA_CHAVE_HMAC_LONGA_E_ALEATORIA',
         'consumer' => 'vale-visitor',

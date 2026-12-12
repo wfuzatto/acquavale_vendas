@@ -38,7 +38,10 @@ final class OrderService
         $normalized = [];
         foreach ($cart as $productId => $qty) {
             $productId = (int)$productId;
-            $qty = max(0, min(20, (int)$qty));
+            if ((!is_int($qty) && !is_string($qty)) || filter_var($qty,FILTER_VALIDATE_INT)===false || (int)$qty<0) {
+                throw new RuntimeException('Quantidade de ingressos inválida.');
+            }
+            $qty = (int)$qty;
             if ($productId > 0 && $qty > 0) {
                 $normalized[$productId] = $qty;
             }
@@ -63,8 +66,10 @@ final class OrderService
         $subtotal = 0.0;
         foreach ($normalized as $id => $qty) {
             $subtotal += (float)$products[$id]['price'] * $qty;
-            if ((int)$products[$id]['requires_visitor'] === 1) {
+            if (\product_requires_admission($products[$id])) {
                 $ticketUnits += $qty;
+            } elseif ($qty>20) {
+                throw new RuntimeException('O limite de cada adicional é 20 unidades.');
             }
         }
 
@@ -72,10 +77,81 @@ final class OrderService
             throw new RuntimeException('Adicione ao menos um ingresso para continuar.');
         }
 
-        $visitors = $payload['visitors'] ?? [];
-        if (!is_array($visitors) || count($visitors) !== $ticketUnits) {
-            throw new RuntimeException('Preencha o cadastro completo de todas as pessoas.');
+        \validate_reservation_cart_capacity($reservation,$products,$normalized);
+
+        $profiles=$payload['holders']??null;
+        $assignments=$payload['assignments']??null;
+        if (is_array($profiles) && is_array($assignments)) {
+            $guestCount=\reservation_guest_count($reservation);
+            $directGuestFlow=(string)($payload['direct_guest_flow']??'')==='1';
+            if ($directGuestFlow && $ticketUnits>$guestCount) {
+                throw new RuntimeException('Cada hóspede pode selecionar no máximo um ingresso.');
+            }
+            $legacyProfiles=!$directGuestFlow && array_is_list($profiles) && count($profiles)===$guestCount;
+            if (count($assignments)!==$ticketUnits) {
+                throw new RuntimeException('Vincule cada ingresso comprado a um hóspede e uma data.');
+            }
+            if (!$legacyProfiles && count($profiles)!==$ticketUnits) {
+                throw new RuntimeException('Preencha os dados de cada hóspede que selecionou um ingresso.');
+            }
+            $profilesByGuest=[];
+            foreach ($profiles as $guestIndex=>$profile) {
+                if (!is_int($guestIndex) && (!is_string($guestIndex) || !ctype_digit($guestIndex))) {
+                    throw new RuntimeException('Índice de hóspede inválido.');
+                }
+                $guestIndex=(int)$guestIndex;
+                if ($guestIndex<0 || $guestIndex>=$guestCount || isset($profilesByGuest[$guestIndex])) {
+                    throw new RuntimeException('Índice de hóspede inválido.');
+                }
+                if (!is_array($profile)
+                    || trim((string)($profile['first_name']??''))===''
+                    || trim((string)($profile['last_name']??''))===''
+                    || !filter_var(trim((string)($profile['email']??'')),FILTER_VALIDATE_EMAIL)
+                    || trim((string)($profile['phone']??''))===''
+                    || \normalize_document((string)($profile['document_number']??''))===''
+                    || !in_array(strtoupper((string)($profile['document_type']??'')),['CPF','RG','CNH'],true)
+                    || !in_array(strtolower((string)($profile['sex']??'')),['feminino','masculino','outro','nao_informado'],true)) {
+                    throw new RuntimeException('Há dados incompletos ou inválidos no cadastro de um hóspede.');
+                }
+                $profilesByGuest[$guestIndex]=$profile;
+            }
+            $visitors=[];
+            $assignedGuests=[];
+            foreach ($assignments as $assignmentIndex=>$assignment) {
+                if (!is_array($assignment)) throw new RuntimeException('Vínculo de ingresso inválido.');
+                if ($legacyProfiles) {
+                    $holder=$assignment['holder_ref']??null;
+                    if (!is_scalar($holder)
+                        || filter_var($holder,FILTER_VALIDATE_INT)===false
+                        || (int)$holder<0 || !isset($profilesByGuest[(int)$holder])) {
+                        throw new RuntimeException('Selecione um hóspede válido para cada ingresso.');
+                    }
+                    $holder=(int)$holder;
+                } else {
+                    if ((!is_int($assignmentIndex) && (!is_string($assignmentIndex) || !ctype_digit($assignmentIndex)))
+                        || (int)$assignmentIndex<0 || (int)$assignmentIndex>=$guestCount
+                        || !isset($profilesByGuest[(int)$assignmentIndex])
+                        || (int)($assignment['holder_ref']??-1)!==(int)$assignmentIndex
+                        || isset($assignedGuests[(int)$assignmentIndex])) {
+                        throw new RuntimeException('O ingresso deve permanecer vinculado ao hóspede que o selecionou.');
+                    }
+                    $holder=(int)$assignmentIndex;
+                }
+                $assignedGuests[$holder]=true;
+                $visitor=$profilesByGuest[$holder];
+                $visitor['product_id']=$assignment['product_id']??null;
+                $visitor['entry_date']=$assignment['entry_date']??'';
+                $visitor['_holder_index']=$holder;
+                $visitors[]=$visitor;
+            }
+        } else {
+            $visitors = $payload['visitors'] ?? [];
+            if (!is_array($visitors) || count($visitors) !== $ticketUnits) {
+                throw new RuntimeException('Preencha o cadastro completo dos hóspedes e vincule cada ingresso.');
+            }
+            $visitors=ReservationQuotaService::resolveHolders($visitors);
         }
+        ReservationQuotaService::validateAssignments($reservation,$products,$normalized,$visitors);
 
         $termsAccepted = (string)($payload['terms_accepted'] ?? '') === '1';
         $biometricConsent = (string)($payload['biometric_consent'] ?? '') === '1';
@@ -97,9 +173,14 @@ final class OrderService
 
         $pdo = \db();
         $savedFiles = [];
+        $quota=new ReservationQuotaService($pdo);
+        $lockKey=null;
 
         try {
+            $lockKey=$quota->lock($reservation);
             $pdo->beginTransaction();
+            $existing=$quota->existingTickets($reservation);
+            ReservationQuotaService::validateAssignments($reservation,$products,$normalized,$visitors,$existing);
 
             $orderCode = \random_code('PED');
             $stmt = $pdo->prepare(
@@ -148,9 +229,10 @@ final class OrderService
                 ]);
             }
 
+            $savedVisitors=[];
             foreach ($visitors as $index => $visitor) {
                 $productId = (int)($visitor['product_id'] ?? 0);
-                if (!isset($products[$productId]) || (int)$products[$productId]['requires_visitor'] !== 1) {
+                if (!isset($products[$productId]) || !\product_requires_admission($products[$productId])) {
                     throw new RuntimeException('Ingresso inválido no cadastro de uma das pessoas.');
                 }
 
@@ -182,7 +264,7 @@ final class OrderService
                     throw new RuntimeException('Sexo inválido.');
                 }
 
-                $entryDate = DateTimeImmutable::createFromFormat('Y-m-d', $entryDateRaw);
+                $entryDate = DateTimeImmutable::createFromFormat('!Y-m-d', $entryDateRaw);
                 if (!$entryDate || $entryDate->format('Y-m-d') !== $entryDateRaw) {
                     throw new RuntimeException('Data de entrada inválida.');
                 }
@@ -190,28 +272,43 @@ final class OrderService
                     throw new RuntimeException('A data de entrada não pode estar no passado.');
                 }
 
-                $photoPath = $this->storePhoto($photos, (int)$index);
-                $savedFiles[] = STORAGE_ROOT . '/private/visitors/' . $photoPath;
+                $reservationCheckin=\reservation_date($reservation['checkin_date']??'');
+                $reservationCheckout=\reservation_date($reservation['checkout_date']??'');
+                $today=new DateTimeImmutable('today');
+                $days=max(1,(int)$product['duration_days']);
+                $allowedStart=$reservationCheckin && $reservationCheckin>$today ? $reservationCheckin : $today;
+                $latestEntry=$reservationCheckout ? $reservationCheckout->modify('-'.$days.' days') : null;
+                if (!$reservationCheckin || !$reservationCheckout || $entryDate<$allowedStart || !$latestEntry || $entryDate>$latestEntry) {
+                    throw new RuntimeException('A data de entrada deve ficar dentro do periodo da reserva e o ingresso deve terminar ate o checkout.');
+                }
 
-                $stmt = $pdo->prepare(
-                    "INSERT INTO acquavale_vendas_visitors
-                    (order_id,first_name,last_name,email,phone,document_type,document_number,sex,photo_path,biometric_consent_at,created_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,NOW(),NOW())"
-                );
-                $stmt->execute([
-                    $orderId,
-                    $firstName,
-                    $lastName,
-                    $email,
-                    $phone,
-                    $documentType,
-                    $documentNumber,
-                    $sex,
-                    $photoPath,
-                ]);
-                $visitorId = (int)$pdo->lastInsertId();
+                $identity=$documentType.':'.$documentNumber;
+                if (isset($savedVisitors[$identity])) {
+                    $visitorId=$savedVisitors[$identity];
+                } else {
+                    $photoPath = $this->storePhoto($photos, (int)$visitor['_holder_index']);
+                    $savedFiles[] = STORAGE_ROOT . '/private/visitors/' . $photoPath;
 
-                $days = max(1, (int)$product['duration_days']);
+                    $stmt = $pdo->prepare(
+                        "INSERT INTO acquavale_vendas_visitors
+                        (order_id,first_name,last_name,email,phone,document_type,document_number,sex,photo_path,biometric_consent_at,created_at)
+                        VALUES (?,?,?,?,?,?,?,?,?,NOW(),NOW())"
+                    );
+                    $stmt->execute([
+                        $orderId,
+                        $firstName,
+                        $lastName,
+                        $email,
+                        $phone,
+                        $documentType,
+                        $documentNumber,
+                        $sex,
+                        $photoPath,
+                    ]);
+                    $visitorId = (int)$pdo->lastInsertId();
+                    $savedVisitors[$identity]=$visitorId;
+                }
+
                 $validTo = $entryDate->modify('+' . ($days - 1) . ' days')->format('Y-m-d');
 
                 $stmt = $pdo->prepare(
@@ -234,7 +331,8 @@ final class OrderService
                 'terms_version' => '2026-09-21',
                 'terms_accepted' => true,
                 'biometric_consent' => true,
-                'visitor_count' => $ticketUnits,
+                'visitor_count' => count($savedVisitors),
+                'ticket_count' => $ticketUnits,
                 'expresso_reservation_code' => $reservation['reservation_code']??null,
                 'expresso_reservation_id' => $reservation['reservation_id']??null,
             ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
@@ -271,6 +369,11 @@ final class OrderService
             }
 
             throw $e;
+        } finally {
+            if ($lockKey!==null) {
+                try { $quota->unlock($lockKey); }
+                catch (Throwable $e) { error_log('Reservation quota lock release failed.'); }
+            }
         }
     }
 
@@ -325,6 +428,10 @@ final class OrderService
             $pdo->rollBack();
             throw new RuntimeException('Pedido não encontrado.');
         }
+        if (!in_array($order['status'],['pending_payment','paid'],true)) {
+            $pdo->rollBack();
+            throw new RuntimeException('Este pedido não está disponível para pagamento.');
+        }
 
         if ($order['status'] !== 'paid') {
             $pdo->prepare(
@@ -346,6 +453,7 @@ final class OrderService
         // before using this request's FPM worker for the real-time visitor push.
         // If FPM is unavailable, leave the durable pending order to the cron.
         register_shutdown_function(static function () use ($orderId): void {
+            if (\cfg('visitor_receiver.transport','push')==='pull') return;
             if (!function_exists('fastcgi_finish_request')) {
                 return;
             }
@@ -388,13 +496,10 @@ final class OrderService
                 v.phone,
                 v.document_type,
                 v.document_number,
-                p.name AS product_name,
-                ti.state AS integration_state,
-                ti.details AS integration_details
+                p.name AS product_name
              FROM acquavale_vendas_tickets t
              JOIN acquavale_vendas_visitors v ON v.id=t.visitor_id
              JOIN acquavale_vendas_products p ON p.id=t.product_id
-             LEFT JOIN acquavale_vendas_ticket_integrations ti ON ti.ticket_id=t.id AND ti.consumer='vale-visitor'
              WHERE t.order_id=?
              ORDER BY t.id"
         );

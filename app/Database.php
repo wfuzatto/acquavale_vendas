@@ -37,6 +37,19 @@ final class Database {
         self::$pdo->exec("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci");
         self::migrateLegacyTableNames(self::$pdo);
         self::runMigrations(self::$pdo);
+        self::migrate(self::$pdo, '20260928_confirmed_access_qr', function(PDO $pdo): void {
+            if (!$pdo->query("SHOW COLUMNS FROM acquavale_vendas_ticket_integrations LIKE 'qr_credential'")->fetch()) {
+                $pdo->exec('ALTER TABLE acquavale_vendas_ticket_integrations ADD COLUMN qr_credential JSON NULL');
+            }
+        });
+        self::migrate(self::$pdo, '20261003_pull_receipts', function(PDO $pdo): void {
+            $pdo->exec("CREATE TABLE IF NOT EXISTS acquavale_vendas_pull_receipts (
+                request_id CHAR(64) PRIMARY KEY,consumer VARCHAR(100) NOT NULL,
+                order_id BIGINT UNSIGNED NOT NULL,claim_token CHAR(64) NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT fk_aqv_pull_order FOREIGN KEY(order_id) REFERENCES acquavale_vendas_orders(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+        });
 
         return self::$pdo;
     }

@@ -24,6 +24,19 @@ Durante o desenvolvimento, `reservation.bypass` pode ser definido como `true`
 para aceitar qualquer código não vazio sem chamar a API externa. Esse modo gera
 uma reserva sintética e deve permanecer `false` em produção.
 
+### Código da reserva e localizador
+
+No Expresso, o código `RES...` é o campo `numero_reserva`; o número exibido
+abaixo dele pode ser o `numero_localizador`. A tela aceita ambos. O serviço
+consulta primeiro `numero_reserva` e, para entradas numéricas sem resultado,
+repete a consulta com `numero_localizador`, reutilizando o token de autenticação.
+Erros de transporte/autenticação não são tratados como reserva inexistente.
+
+O código ou localizador retornado deve corresponder à consulta. O serviço mantém
+`reservation_code` com o código canônico `RES...`, usado na revalidação do pedido,
+e preserva `reservation_locator` e `lookup_code` para identificar a consulta.
+Os mesmos limites de hóspedes, datas e diárias continuam sendo aplicados.
+
 Para usar o backend iPlate, defina `provider` como `iplate` e preencha a seção
 `iplate` mostrada em `config/config.example.php`, usando o endereço onde o backend
 realmente está instalado e uma conta de operador ativa.
@@ -51,7 +64,8 @@ Sirva `tests/fixtures/reservation-api.php` com o servidor embutido do PHP em um
 endereço de loopback. Defina `AQV_TEST_API_URL` com esse endereço e execute
 `php tests/reservation_service_test.php`. Os testes cobrem o contrato JSON,
 normalização dos campos, seleção de provedor, token nulo, erro HTTP e reserva
-diferente da solicitada, usando somente dados sintéticos.
+diferente da solicitada, busca por localizador e revalidação pelo código canônico,
+usando somente dados sintéticos.
 
 No projeto iPlate, `php backend/tests/reservation-search-test.php` verifica a busca
 exata, o filtro de hoje, a autenticação e a resposta de indisponibilidade. Esse

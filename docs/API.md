@@ -34,6 +34,10 @@ A validação trava a linha do ingresso dentro de transação. A resposta válid
 
 ## Integração com Vale Visitor / HikCentral
 
+**Contrato atualizado de entrega de QR:** consulte [QR-DELIVERY.md](QR-DELIVERY.md).
+`sale-ticket-status` agora exige o claim atual em todos os estados e `qr_credential`
+com confirmação de distribuição para `confirmed`. IDs isolados não liberam acesso.
+
 O fluxo principal é **push online → Vale Visitor local**. Após o pagamento, o AcquaVale Vendas envia a venda para o receiver local por HTTPS com assinatura HMAC. O fluxo `sale-next` continua disponível como fallback/pull para diagnóstico ou contingência.
 
 ### 1. Buscar venda paga
@@ -55,11 +59,12 @@ Cada ticket retorna `ticket_code`, dados do visitante, validade e `photo_url` ab
   "consumer":"vale-visitor",
   "order_code":"PED-...",
   "ticket_code":"AQV-...",
+  "claim_token":"claim atual do pedido",
   "state":"confirmed",
   "external_reservation_id":"123",
   "hcp_visitor_id":"1",
   "hcp_reference":"757...",
-  "message":"HikCentral confirmou face e credencial.",
+  "message":"Exemplo incompleto: enviar também qr_credential conforme QR-DELIVERY.md.",
   "details":{"state":"confirmed","doors":[]}
 }
 ```
